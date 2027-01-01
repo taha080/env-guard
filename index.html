@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>env-guard — audit a .env file before you commit or share it</title>
+<meta name="description" content="Free tool: paste a .env file and get a security score with line-by-line findings. Runs entirely in your browser; secret values are never shown.">
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, sans-serif; margin: 0 auto; max-width: 860px; padding: 24px 16px 64px; line-height: 1.5; }
+  h1 { margin-bottom: 4px; }
+  .sub { opacity: .75; margin-top: 0; }
+  textarea { width: 100%; min-height: 260px; font-family: ui-monospace, monospace; font-size: 13px; padding: 12px; box-sizing: border-box; border-radius: 8px; }
+  button { padding: 10px 18px; border-radius: 8px; border: 0; cursor: pointer; font-weight: 600; margin: 12px 8px 12px 0; }
+  .primary { background: #1f6feb; color: #fff; }
+  #score { font-size: 28px; font-weight: 700; margin: 16px 0 4px; }
+  .finding { border-left: 4px solid #999; padding: 8px 12px; margin: 10px 0; background: rgba(127,127,127,.08); border-radius: 0 8px 8px 0; }
+  .error { border-color: #d1242f; } .warning { border-color: #bf8700; } .info { border-color: #1f6feb; }
+  .sev { font-weight: 700; text-transform: uppercase; font-size: 12px; }
+  .fix { opacity: .8; font-size: 14px; }
+  footer { margin-top: 40px; opacity: .7; font-size: 14px; }
+</style>
+</head>
+<body>
+<h1>env-guard</h1>
+<p class="sub">Audit a .env file before you commit or share it. Paste it below — everything runs in your browser, nothing is uploaded, and secret values are never shown back.</p>
+<textarea id="input" spellcheck="false" placeholder="APP_ENV=production&#10;API_KEY=your-api-key-here&#10;..."></textarea>
+<div>
+  <button class="primary" id="audit">Audit .env</button>
+  <button id="risky">Load risky example</button>
+  <button id="safe">Load safe example</button>
+</div>
+<div id="score"></div>
+<div id="results"></div>
+<footer>Built by Taha Ahsan · <a href="https://github.com/taha080/env-guard">Source on GitHub</a> · CLI version: <code>python env_guard.py .env</code></footer>
+<script>
+const PENALTY = {info:3, warning:10, error:25};
+const ORDER = {info:0, warning:1, error:2};
+const SECRET_KEY = /(SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE|API_?KEY|ACCESS_?KEY|AUTH|CREDENTIAL|_KEY$)/i;
+const TOKEN_SHAPE = /(sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|glpat-[A-Za-z0-9_-]{16,})/;
+const JWT = /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/;
+const PLACEHOLDER = /(your[-_]|example|placeholder|change[-_]?me|xxx+|<[^>]+>|\$\{[^}]+\}|replace[-_]?me|insert[-_]|todo|none|null|^\*+$|^\.+$)/i;
+const WEAK = ["password","password123","123456","12345678","admin","admin123","letmein","qwerty","secret","changeme","default","test","root","pass","1234","0000","111111"];
+const DEBUG_KEYS = ["DEBUG","FLASK_DEBUG","DJANGO_DEBUG","APP_DEBUG"];
+const TLS_OFF = ["NODE_TLS_REJECT_UNAUTHORIZED","PYTHONHTTPSVERIFY","SSL_VERIFY","TLS_VERIFY","VERIFY_SSL","CURL_SSL_VERIFY"];
+const LOCAL = ["localhost","127.0.0.1","0.0.0.0","::1"];
+
+function unquote(value) {
+  value = value.trim();
+  if (value.length >= 2 && value[0] === value[value.length-1] && (value[0] === "'" || value[0] === '"'))
+    return [value.slice(1, -1), true];
+  if (value.includes(" #")) value = value.split(" #")[0].trimEnd();
+  return [value, false];
+}
+function looksReal(value) {
+  if (value.length < 16 || PLACEHOLDER.test(value)) return false;
+  const classes = [/[a-z]/, /[A-Z]/, /[0-9]/, /[^A-Za-z0-9]/].filter(p => p.test(value)).length;
+  return classes >= 3;
+}
+function audit(text) {
+  const findings = [], seen = {};
+  const add = (rule, severity, line, message, advice) => findings.push({rule, severity, line, message, advice});
+  text.split("\n").forEach((raw, i) => {
+    const idx = i + 1, stripped = raw.trim();
+    if (!stripped || stripped.startsWith("#")) return;
+    if (/-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(raw)) {
+      add("EG102","error",idx,"A private key block is stored in this file.","Move private keys to a secrets manager or a file outside version control, and rotate this key.");
+      return;
+    }
+    const m = raw.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.]*)\s*=\s*(.*)$/);
+    if (!m) return;
+    const key = m[1], upper = key.toUpperCase();
+    const [value, quoted] = unquote(m[2]);
+    const isSecret = SECRET_KEY.test(key);
+    const placeholder = value ? PLACEHOLDER.test(value) : false;
+
+    if (upper in seen)
+      add("EG110","info",idx,`${key} is defined again (first set on line ${seen[upper]}); most loaders keep the last value, which is easy to misread.`,"Keep one definition per key.");
+    else seen[upper] = idx;
+
+    if (!value) {
+      if (isSecret) add("EG111","info",idx,`${key} is empty; the app may fail at runtime or fall back to an insecure default.`,"Set it in the real environment, or document that it is intentionally optional.");
+      return;
+    }
+    if (TOKEN_SHAPE.test(value))
+      add("EG103","error",idx,`${key} holds a value shaped like a real provider token (value not shown).`,"Revoke/rotate it if this file was ever shared, and load it from a secrets manager instead.");
+    else if (JWT.test(value))
+      add("EG114","warning",idx,`${key} holds a JWT; tokens expire and leak identity claims, so they do not belong in a shared .env.`,"Mint tokens at runtime instead of storing one.");
+    else if (isSecret && looksReal(value))
+      add("EG101","error",idx,`${key} looks like a real hard-coded secret (value not shown).`,"Keep real secrets out of files you commit or share; use a secrets manager or CI secret store.");
+
+    const urlPw = value.match(/\b[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:([^/\s@]+)@/i);
+    if (urlPw && !PLACEHOLDER.test(urlPw[1]))
+      add("EG104","error",idx,`${key} is a URL with the password embedded in it (value not shown).`,"Split credentials out of the URL or load the whole URL from a secrets manager; rotate the password if this file was shared.");
+
+    if (isSecret && WEAK.includes(value.toLowerCase()))
+      add("EG105","warning",idx,`${key} uses a common weak password value.`,"Use a long random value, generated per environment.");
+    if (DEBUG_KEYS.includes(upper) && ["true","1","yes","on"].includes(value.toLowerCase()))
+      add("EG106","warning",idx,`${key} is on; debug mode can expose stack traces, settings and an interactive console in production.`,"Turn debug off outside local development.");
+    if (["NODE_ENV","APP_ENV","ENVIRONMENT"].includes(upper) && ["development","dev","local"].includes(value.toLowerCase()))
+      add("EG106","warning",idx,`${key}=${value.toLowerCase()} selects a development environment, which often relaxes security checks.`,"Set the production environment explicitly where this file is deployed.");
+    if (/CORS/i.test(key) && ["*","'*'",'"*"'].includes(value.trim()))
+      add("EG107","warning",idx,`${key} allows every origin (*); any website can call this API from a visitor's browser.`,"List the exact origins you trust instead of *.");
+    const httpHosts = [...value.matchAll(/\bhttp:\/\/([A-Za-z0-9.-]+)/gi)].map(x => x[1]);
+    const badHost = httpHosts.find(h => !LOCAL.includes(h.toLowerCase()));
+    if (badHost)
+      add("EG108","warning",idx,`${key} points at a plain http:// endpoint (${badHost}); traffic, including credentials, is unencrypted.`,"Use https:// for anything beyond localhost.");
+    if (TLS_OFF.includes(upper) && ["false","0","no","off"].includes(value.toLowerCase()))
+      add("EG109","warning",idx,`${key} disables TLS certificate verification, so man-in-the-middle attacks go unnoticed.`,"Keep verification on; fix the certificate instead.");
+    if (value.toLowerCase().includes("localhost") || value.includes("127.0.0.1"))
+      add("EG112","info",idx,`${key} points at localhost; deployed copies of this file will silently talk to the wrong machine.`,"Use the real host name outside local development.");
+    if (!quoted && /\s/.test(value) && !placeholder)
+      add("EG113","info",idx,`${key} has spaces in an unquoted value; some loaders truncate it at the first space.`,"Wrap the value in quotes.");
+  });
+  const score = Math.max(0, 100 - findings.reduce((s, f) => s + PENALTY[f.severity], 0));
+  const grade = score >= 90 ? "A" : score >= 75 ? "B" : score >= 60 ? "C" : score >= 40 ? "D" : "F";
+  findings.sort((a, b) => ORDER[b.severity] - ORDER[a.severity] || a.line - b.line);
+  return {score, grade, findings};
+}
+
+const RISKY = `# Deliberately risky sample: every line below trips a rule.
+NODE_ENV=development
+DEBUG=true
+API_KEY=Xk9mQ2vLp7Zr4Ns8Wd3Yb6Hc1Tf5Gj
+DATABASE_URL=postgres://admin:Sup3rSecret99@db.example.com:5432/appdb
+ADMIN_PASSWORD=password123
+CORS_ORIGINS=*
+API_BASE_URL=http://api.example.com
+NODE_TLS_REJECT_UNAUTHORIZED=0
+CACHE_URL=redis://localhost:6379
+EMPTY_SECRET=
+DEBUG=false
+GREETING=hello world this is unquoted`;
+const SAFE = `# Copy to .env and fill in real values locally. Never commit the copy.
+APP_ENV=production
+DEBUG=false
+API_KEY=your-api-key-here
+DATABASE_URL=postgres://app.example.com:5432/appdb
+CORS_ORIGINS=https://app.example.com
+API_BASE_URL=https://api.example.com
+SESSION_SECRET=<generate-a-long-random-value>`;
+
+function render(report) {
+  document.getElementById("score").textContent = `Score: ${report.score}/100 · Grade ${report.grade}`;
+  const box = document.getElementById("results");
+  box.innerHTML = "";
+  if (!report.findings.length) {
+    box.innerHTML = "<p>No findings. Nothing here looks like a leaked secret or an unsafe setting.</p>";
+    return;
+  }
+  for (const f of report.findings) {
+    const div = document.createElement("div");
+    div.className = "finding " + f.severity;
+    const head = document.createElement("div");
+    head.innerHTML = `<span class="sev"></span> <span></span>`;
+    head.children[0].textContent = f.severity;
+    head.children[1].textContent = `${f.rule} · line ${f.line} — ${f.message}`;
+    const fix = document.createElement("div");
+    fix.className = "fix";
+    fix.textContent = "→ " + f.advice;
+    div.append(head, fix);
+    box.appendChild(div);
+  }
+}
+document.getElementById("audit").onclick = () =>
+  render(audit(document.getElementById("input").value));
+document.getElementById("risky").onclick = () => {
+  document.getElementById("input").value = RISKY;
+  render(audit(RISKY));
+};
+document.getElementById("safe").onclick = () => {
+  document.getElementById("input").value = SAFE;
+  render(audit(SAFE));
+};
+</script>
+</body>
+</html>
